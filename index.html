@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Device Wi-Fi setup</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font: 1rem/1.5 system-ui, sans-serif; max-width: 26rem; margin: 0 auto; padding: 1.5rem 1rem; }
+  h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+  label { display: block; margin-top: 1rem; font-weight: 600; }
+  input:not([type=checkbox]), button { width: 100%; min-height: 3rem; font: inherit; padding: 0 .75rem; border-radius: .5rem; }
+  input:not([type=checkbox]) { border: 1px solid #888; }
+  button { margin-top: 1rem; border: 0; background: #1558b0; color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; }
+  fieldset { border: 0; margin: 0; padding: 0; }
+  .check { display: flex; align-items: center; gap: .5rem; min-height: 3rem; margin: 0; font-weight: 400; }
+  .check input { width: 1.25rem; height: 1.25rem; }
+  #status { margin-top: 1.5rem; padding: .75rem; border: 1px solid #888; border-radius: .5rem; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Device Wi-Fi setup</h1>
+
+<button id="connect" type="button">Choose device</button>
+
+<form id="form">
+  <fieldset id="fields" disabled>
+    <label for="ssid">Network name (SSID)</label>
+    <input id="ssid" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+
+    <label for="password">Password</label>
+    <input id="password" type="password" autocomplete="off" autocapitalize="none" autocorrect="off"
+           spellcheck="false" aria-describedby="hint">
+    <small id="hint">Leave empty for an open network.</small>
+    <label class="check"><input id="show" type="checkbox"> Show password</label>
+
+    <button type="submit">Send to device</button>
+  </fieldset>
+</form>
+
+<div id="status" role="status">No device connected.</div>
+
+<script>
+'use strict';
+
+// Must match the firmware. See "GATT protocol" in README.md.
+const uuid = (id) => `5d56${id}-f2a3-4b60-9645-c6794235f426`;
+const SERVICE = uuid('0001');
+const SSID = uuid('0002');
+const PASSWORD = uuid('0003');
+const COMMAND = uuid('0004');
+const STATUS = uuid('0005');
+
+const $ = (id) => document.getElementById(id);
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+let device = null;
+let chars = null;
+
+const show = (text) => { $('status').textContent = text; };
+const showDeviceStatus = (view) => show(`Device: ${decoder.decode(view)}`);
+
+function onDisconnected() {
+  chars = null;
+  $('fields').disabled = true;
+  $('connect').disabled = false;
+  $('connect').textContent = 'Choose device';
+  show(`Bluetooth disconnected. Last message: ${$('status').textContent}`);
+}
+
+async function connect() {
+  $('connect').disabled = true;
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    show('Connecting over Bluetooth…');
+
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE);
+    // Android handles one GATT operation at a time, so nothing here runs in parallel.
+    const found = {
+      ssid: await service.getCharacteristic(SSID),
+      password: await service.getCharacteristic(PASSWORD),
+      command: await service.getCharacteristic(COMMAND),
+      status: await service.getCharacteristic(STATUS),
+    };
+    found.status.addEventListener('characteristicvaluechanged', (e) => showDeviceStatus(e.target.value));
+    await found.status.startNotifications();
+    showDeviceStatus(await found.status.readValue());
+
+    chars = found;
+    $('fields').disabled = false;
+    $('connect').textContent = `Connected: ${device.name || 'unnamed device'}`;
+  } catch (err) {
+    if (device?.gatt.connected) device.gatt.disconnect();
+    $('connect').disabled = false;
+    show(err.name === 'NotFoundError'
+      ? 'No device selected, or the setup service was not found.'
+      : `Bluetooth error: ${err.message}`);
+  }
+}
+
+async function send(event) {
+  event.preventDefault();
+  // The limits are in bytes, not characters, so maxlength cannot enforce them.
+  const ssid = encoder.encode($('ssid').value);
+  const password = encoder.encode($('password').value);
+  if (ssid.length < 1 || ssid.length > 32) return show('Network name must be 1 to 32 bytes.');
+  if (password.length !== 0 && (password.length < 8 || password.length > 63)) {
+    return show('Password must be 8 to 63 bytes, or empty for an open network.');
+  }
+
+  $('fields').disabled = true;
+  show('Sending… Accept the pairing request if your phone shows one.');
+  try {
+    await chars.ssid.writeValueWithResponse(ssid);
+    // Written even when empty, so a password from an earlier attempt is cleared.
+    await chars.password.writeValueWithResponse(password);
+    await chars.command.writeValueWithResponse(Uint8Array.of(0x01));
+    $('password').value = '';
+  } catch (err) {
+    show(`Sending failed: ${err.message} If your phone asked to pair, accept and send again.`);
+  } finally {
+    $('fields').disabled = !chars;
+  }
+}
+
+$('connect').addEventListener('click', connect);
+$('form').addEventListener('submit', send);
+$('show').addEventListener('change', (e) => { $('password').type = e.target.checked ? 'text' : 'password'; });
+
+if (!navigator.bluetooth) {
+  $('connect').disabled = true;
+  show('This browser does not support Web Bluetooth. Open this page over HTTPS in Chrome on Android.');
+}
+</script>
+</body>
+</html>
